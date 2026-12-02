@@ -36,6 +36,14 @@ input double   InpLotSize             = 0.01;        // Fixed lot size per trade
 input group "=== ENTRY MANAGEMENT ==="
 input int      InpEntryCooldownMs     = 500;         // Entry cooldown (ms)
 
+input group "=== ENGINE SELECTOR ==="
+enum ENUM_ENGINE_MODE
+{
+   ENGINE_1 = 0,   // Engine 1 - cross-linked stops (BUY SL == SELL TP)
+   ENGINE_2 = 1    // Engine 2 - 1:1 R:R per side, OCO forced
+};
+input ENUM_ENGINE_MODE InpEngineMode = ENGINE_1;     // Active engine
+
 input group "=== STRADDLE ENTRY ==="
 input double   InpStraddleDistance    = 5.0;         // Distance from ref price to stop order (price units)
 input double   InpTpDistance          = 10.0;        // TP distance from stop entry (price units)
@@ -183,6 +191,7 @@ int OnInit()
          " | fixed lot=", InpLotSize,
          " min lot=", g_volMin, " step=", g_volStep,
          " tickSize=", g_tickSize, " digits=", g_digits);
+   Print("Engine mode: ", (InpEngineMode == ENGINE_1 ? "ENGINE_1" : "ENGINE_2"));
    return INIT_SUCCEEDED;
 }
 
@@ -472,9 +481,21 @@ bool PlaceStraddle()
    double sellEntry = NormalizeToTick(ref - d);
    double sellTp    = NormalizeToTick(ref - d - tpD);
 
-   // Cross-linked stops: BUY SL == SELL TP, SELL SL == BUY TP
-   double buySl  = sellTp;
-   double sellSl = buyTp;
+   double buySl  = 0;
+   double sellSl = 0;
+
+   if(InpEngineMode == ENGINE_1)
+   {
+      // Engine 1: cross-linked stops (BUY SL == SELL TP, SELL SL == BUY TP)
+      buySl  = sellTp;                       // ref - D - T
+      sellSl = buyTp;                        // ref + D + T
+   }
+   else // ENGINE_2
+   {
+      // Engine 2: 1:1 R:R per side
+      buySl  = NormalizeToTick(ref + d - tpD);   // entry - T
+      sellSl = NormalizeToTick(ref - d + tpD);   // entry + T
+   }
 
    // 3) Sanity: stop orders must be on the correct side of market
    if(buyEntry <= t.ask)  { if(InpVerboseLog) Print("BUY STOP entry <= Ask; skipping"); return false; }
@@ -539,7 +560,8 @@ bool PlaceStraddle()
    g_straddlePlacedTime = TimeCurrent();
    g_straddleActive     = true;
 
-   PrintFormat("STRADDLE placed: ref=%.5f buy=%.5f tp=%.5f sl=%.5f sell=%.5f tp=%.5f sl=%.5f | phase=WAITING",
+   PrintFormat("STRADDLE placed [%s]: ref=%.5f buy=%.5f tp=%.5f sl=%.5f sell=%.5f tp=%.5f sl=%.5f",
+               (InpEngineMode == ENGINE_1 ? "Engine 1" : "Engine 2"),
                ref, buyEntry, buyTp, buySl, sellEntry, sellTp, sellSl);
    return g_straddleActive;
 }
@@ -745,20 +767,28 @@ void ManageStraddle()
    }
 
    // One side filled -> optionally cancel the other
-   if(buyPending && !sellPending && InpCancelOppositeOnFill)
+   if(buyPending && !sellPending && OcoEnabled())
    {
       Print("SELL side filled; cancelling BUY STOP");
       CancelPending(g_buyStopTicket);
       g_buyStopTicket = 0;
       g_straddleActive = false;
    }
-   else if(sellPending && !buyPending && InpCancelOppositeOnFill)
+   else if(sellPending && !buyPending && OcoEnabled())
    {
       Print("BUY side filled; cancelling SELL STOP");
       CancelPending(g_sellStopTicket);
       g_sellStopTicket = 0;
       g_straddleActive = false;
    }
+}
+
+//+------------------------------------------------------------------+
+//| OCO is forced ON for Engine 2; for Engine 1 respect the input.   |
+//+------------------------------------------------------------------+
+bool OcoEnabled()
+{
+   return (InpEngineMode == ENGINE_2) ? true : InpCancelOppositeOnFill;
 }
 
 //+------------------------------------------------------------------+
@@ -965,9 +995,13 @@ void UpdateDashboard()
    DrawLabel("STRADDLE", x, y+lh*9, StringFormat("Straddle: ref=%.5f  buy#%I64u  sell#%I64u  active=%s",
              g_straddleRefPrice, g_buyStopTicket, g_sellStopTicket,
              g_straddleActive ? "YES" : "NO"), clrSilver);
-   DrawLabel("PHASE",   x, y+lh*10, StringFormat("Phase: %s  Loop: %s", PhaseName(), InpLoopEnabled ? "ON" : "OFF"),
+   DrawLabel("ENGINE",  x, y+lh*10, "Engine: " + (InpEngineMode == ENGINE_1
+             ? "1 (cross-linked stops)"
+             : "2 (1:1 R:R, OCO forced)"),
+             (InpEngineMode == ENGINE_1 ? clrSilver : clrAqua));
+   DrawLabel("PHASE",   x, y+lh*11, StringFormat("Phase: %s  Loop: %s", PhaseName(), InpLoopEnabled ? "ON" : "OFF"),
              PhaseColor());
-   DrawLabel("CYCLE",   x, y+lh*11, StringFormat("Cycle: #%d  Last: %s  (%s)",
+   DrawLabel("CYCLE",   x, y+lh*12, StringFormat("Cycle: #%d  Last: %s  (%s)",
              g_cycleCount, g_lastResolveKind == "" ? "-" : g_lastResolveKind,
              g_lastResolveTime > 0 ? TimeToString(g_lastResolveTime, TIME_DATE|TIME_SECONDS) : "-"), clrSilver);
 }
