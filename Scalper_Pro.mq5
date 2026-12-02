@@ -419,16 +419,18 @@ bool PlaceStraddle()
    double ref = (t.ask + t.bid) * 0.5;
 
    // 2) Price levels
-   double d = InpStraddleDistance;
+   double d   = InpStraddleDistance;
    double tpD = InpTpDistance;
 
    double buyEntry  = NormalizeToTick(ref + d);
    double buyTp     = NormalizeToTick(ref + d + tpD);
-   double buySl     = NormalizeToTick(ref + d - tpD);
 
    double sellEntry = NormalizeToTick(ref - d);
    double sellTp    = NormalizeToTick(ref - d - tpD);
-   double sellSl    = NormalizeToTick(ref - d + tpD);
+
+   // Cross-linked stops: BUY SL == SELL TP, SELL SL == BUY TP
+   double buySl  = sellTp;
+   double sellSl = buyTp;
 
    // 3) Sanity: stop orders must be on the correct side of market
    if(buyEntry <= t.ask)  { if(InpVerboseLog) Print("BUY STOP entry <= Ask; skipping"); return false; }
