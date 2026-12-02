@@ -1,12 +1,12 @@
 //+------------------------------------------------------------------+
 //|                                                Scalper_Pro.mq5   |
-//|                              Scalper Pro - signal-less fixed-lot |
-//|                              execution shell. No SL/TP.          |
+//|                              Scalper Pro - fixed-lot straddle    |
+//|                              execution shell (pending stops).    |
 //+------------------------------------------------------------------+
 #property copyright "Scalper Pro"
-#property version   "2.00"
+#property version   "2.10"
 #property strict
-// Signal-less fixed-lot execution shell. No SL/TP.
+// Fixed-lot straddle execution shell using pending stop orders.
 
 #include <Trade\Trade.mqh>
 #include <Trade\SymbolInfo.mqh>
@@ -35,6 +35,12 @@ input double   InpLotSize             = 0.01;        // Fixed lot size per trade
 
 input group "=== ENTRY MANAGEMENT ==="
 input int      InpEntryCooldownMs     = 500;         // Entry cooldown (ms)
+
+input group "=== STRADDLE ENTRY ==="
+input double   InpStraddleDistance    = 5.0;         // Distance from ref price to stop order (price units)
+input double   InpTpDistance          = 10.0;        // TP distance from stop entry (price units)
+input bool     InpCancelOppositeOnFill = true;       // Cancel opposite pending when one fills
+input int      InpPendingExpiryMinutes = 0;          // Pending order expiry (0 = no expiry)
 
 input group "=== SPREAD / SLIPPAGE ==="
 input double   InpMaxSpreadPoints     = 50;          // Max spread (points)
@@ -70,6 +76,13 @@ int            g_lastEntryDir = 0;
 double         g_dayStartEquity = 0;
 int            g_dayStamp      = -1;
 
+// Straddle state
+ulong          g_buyStopTicket  = 0;
+ulong          g_sellStopTicket = 0;
+double         g_straddleRefPrice = 0;      // price both orders were anchored to
+datetime       g_straddlePlacedTime = 0;
+bool           g_straddleActive = false;    // true while at least one pending straddle order is outstanding
+
 // Dashboard
 string         g_dashPrefix = "TS_V1_";
 int            g_lastDashMs = 0;
@@ -88,6 +101,12 @@ long NowMs()
 int OnInit()
 {
    g_symbol = (InpSymbol == "" ? _Symbol : InpSymbol);
+
+   if(InpStraddleDistance <= 0 || InpTpDistance <= 0)
+   {
+      Print("InpStraddleDistance and InpTpDistance must be > 0");
+      return INIT_PARAMETERS_INCORRECT;
+   }
 
    if(!sym.Name(g_symbol))
    {
@@ -113,6 +132,14 @@ int OnInit()
    g_dayStartEquity = acc.Equity();
    g_dayStamp = DayStamp(TimeCurrent());
 
+   // Init straddle state
+   g_buyStopTicket  = 0;
+   g_sellStopTicket = 0;
+   g_straddleActive = false;
+
+   // Best-effort cleanup of orphan straddle pendings from a previous run
+   CancelStraddleByComment();
+
    if(!EventSetMillisecondTimer(50))
    {
       Print("Warning: millisecond timer failed");
@@ -132,6 +159,7 @@ void OnDeinit(const int reason)
 {
    EventKillTimer();
    ObjectsDeleteAll(0, g_dashPrefix);
+   CancelStraddle();
    Comment("");
 }
 
@@ -290,60 +318,225 @@ bool CooldownPassed()
 }
 
 //+------------------------------------------------------------------+
-//| Execution: Open position                                        |
+//| Round a price to the symbol's tick size                          |
 //+------------------------------------------------------------------+
-bool ExecuteEntry(int dir)
+double NormalizeToTick(double price)
 {
+   double ts = (g_tickSize > 0 ? g_tickSize : g_point);
+   double r  = MathRound(price / ts) * ts;
+   return NormalizeDouble(r, g_digits);
+}
+
+//+------------------------------------------------------------------+
+//| Check whether a pending order with a given ticket is still open  |
+//+------------------------------------------------------------------+
+bool PendingExists(ulong ticket)
+{
+   if(ticket == 0) return false;
+   return OrderSelect(ticket);   // returns false if not found
+}
+
+//+------------------------------------------------------------------+
+//| Cancel a pending order by ticket                                 |
+//+------------------------------------------------------------------+
+bool CancelPending(ulong ticket)
+{
+   if(ticket == 0) return false;
+   if(!OrderSelect(ticket)) return false;
+   if(!trade.OrderDelete(ticket))
+   {
+      PrintFormat("Cancel failed ticket=%I64u retcode=%d %s",
+                  ticket, trade.ResultRetcode(),
+                  trade.ResultRetcodeDescription());
+      return false;
+   }
+   return true;
+}
+
+//+------------------------------------------------------------------+
+//| Cancel any outstanding straddle pendings                         |
+//+------------------------------------------------------------------+
+void CancelStraddle()
+{
+   if(g_buyStopTicket  > 0) CancelPending(g_buyStopTicket);
+   if(g_sellStopTicket > 0) CancelPending(g_sellStopTicket);
+   g_buyStopTicket  = 0;
+   g_sellStopTicket = 0;
+   g_straddleActive = false;
+}
+
+//+------------------------------------------------------------------+
+//| Find a pending order ticket by type and entry price (our magic)  |
+//+------------------------------------------------------------------+
+ulong FindPendingTicket(ENUM_ORDER_TYPE type, double entryPrice)
+{
+   double tol = g_point * 2;
+   for(int i = OrdersTotal() - 1; i >= 0; i--)
+   {
+      ulong ticket = OrderGetTicket(i);
+      if(ticket == 0) continue;
+      if(!OrderSelect(ticket)) continue;
+      if(OrderGetString(ORDER_SYMBOL) != g_symbol) continue;
+      if(OrderGetInteger(ORDER_MAGIC) != InpMagic) continue;
+      if((ENUM_ORDER_TYPE)OrderGetInteger(ORDER_TYPE) != type) continue;
+      double op = OrderGetDouble(ORDER_PRICE_OPEN);
+      if(MathAbs(op - entryPrice) <= tol) return ticket;
+   }
+   return 0;
+}
+
+//+------------------------------------------------------------------+
+//| Cancel any pending orders with our magic+symbol+straddle comment |
+//+------------------------------------------------------------------+
+void CancelStraddleByComment()
+{
+   for(int i = OrdersTotal() - 1; i >= 0; i--)
+   {
+      ulong ticket = OrderGetTicket(i);
+      if(ticket == 0) continue;
+      if(!OrderSelect(ticket)) continue;
+      if(OrderGetString(ORDER_SYMBOL) != g_symbol) continue;
+      if(OrderGetInteger(ORDER_MAGIC) != InpMagic) continue;
+      string cmt = OrderGetString(ORDER_COMMENT);
+      if(StringFind(cmt, "Straddle") >= 0)
+         trade.OrderDelete(ticket);
+   }
+}
+
+//+------------------------------------------------------------------+
+//| Place the straddle (both stop orders)                            |
+//| Returns true only if BOTH orders are accepted by the broker      |
+//+------------------------------------------------------------------+
+bool PlaceStraddle()
+{
+   if(!InpEnableTrading) return false;
    if(!sym.RefreshRates()) return false;
 
    MqlTick t;
    if(!SymbolInfoTick(g_symbol, t)) return false;
 
-   double price = (dir > 0) ? t.ask : t.bid;
+   // 1) Reference price (midpoint)
+   double ref = (t.ask + t.bid) * 0.5;
+
+   // 2) Price levels
+   double d = InpStraddleDistance;
+   double tpD = InpTpDistance;
+
+   double buyEntry  = NormalizeToTick(ref + d);
+   double buyTp     = NormalizeToTick(ref + d + tpD);
+   double buySl     = NormalizeToTick(ref + d - tpD);
+
+   double sellEntry = NormalizeToTick(ref - d);
+   double sellTp    = NormalizeToTick(ref - d - tpD);
+   double sellSl    = NormalizeToTick(ref - d + tpD);
+
+   // 3) Sanity: stop orders must be on the correct side of market
+   if(buyEntry <= t.ask)  { if(InpVerboseLog) Print("BUY STOP entry <= Ask; skipping"); return false; }
+   if(sellEntry >= t.bid) { if(InpVerboseLog) Print("SELL STOP entry >= Bid; skipping"); return false; }
+
+   // 4) Sanity: SL/TP must be beyond broker StopsLevel from entry
+   double minDist = g_stopsLevel * g_point;
+   if(MathAbs(buyEntry - buyTp) < minDist || MathAbs(buyEntry - buySl) < minDist)  { Print("BUY SL/TP too close to entry");  return false; }
+   if(MathAbs(sellEntry - sellTp) < minDist || MathAbs(sellEntry - sellSl) < minDist){ Print("SELL SL/TP too close to entry"); return false; }
+
+   // 5) Volume
    double vol = CalcVolume();
+   if(vol <= 0) return false;
 
-   // Margin feasibility check
-   double marginRequired = 0;
-   ENUM_ORDER_TYPE otype = (dir > 0 ? ORDER_TYPE_BUY : ORDER_TYPE_SELL);
-   if(!OrderCalcMargin(otype, g_symbol, vol, price, marginRequired)) return false;
-   if(marginRequired > acc.FreeMargin() * 0.9)
+   // 6) Margin check for BOTH orders (approximate)
+   double marginReq = 0;
+   if(!OrderCalcMargin(ORDER_TYPE_BUY, g_symbol, vol, buyEntry, marginReq)) { Print("OrderCalcMargin BUY failed"); return false; }
+   if(marginReq * 2.0 > acc.FreeMargin() * 0.9)
    {
-      if(InpVerboseLog)
-         PrintFormat("Skip: margin %.2f > free %.2f", marginRequired, acc.FreeMargin());
+      PrintFormat("Skip straddle: margin %.2f x2 > free %.2f", marginReq, acc.FreeMargin());
       return false;
    }
 
-   // Send (no SL/TP)
-   bool ok = false;
-   if(dir > 0) ok = trade.Buy(vol, g_symbol, price, 0, 0, "Scalper_Pro");
-   else        ok = trade.Sell(vol, g_symbol, price, 0, 0, "Scalper_Pro");
-
-   if(!ok)
+   // 7) Expiry
+   datetime expiry = 0;
+   ENUM_ORDER_TYPE_TIME timeType = ORDER_TIME_GTC;
+   if(InpPendingExpiryMinutes > 0)
    {
-      PrintFormat("Order failed: retcode=%d %s",
-                  trade.ResultRetcode(),
-                  trade.ResultRetcodeDescription());
+      expiry = TimeCurrent() + InpPendingExpiryMinutes * 60;
+      timeType = ORDER_TIME_SPECIFIED;
+   }
+
+   // 8) Send orders, capturing each ticket immediately
+   g_buyStopTicket  = 0;
+   g_sellStopTicket = 0;
+
+   bool okBuy = trade.BuyStop(vol, buyEntry, g_symbol, buySl, buyTp, timeType, expiry, "Scalper_Pro Straddle BUY");
+   uint buyRc = trade.ResultRetcode();
+   if(okBuy) g_buyStopTicket = trade.ResultOrder();
+
+   bool okSell = trade.SellStop(vol, sellEntry, g_symbol, sellSl, sellTp, timeType, expiry, "Scalper_Pro Straddle SELL");
+   uint sellRc = trade.ResultRetcode();
+   if(okSell) g_sellStopTicket = trade.ResultOrder();
+
+   if(!okBuy || !okSell)
+   {
+      PrintFormat("Straddle placement failed. buy_ok=%d buy_rc=%u sell_ok=%d sell_rc=%u",
+                  okBuy, buyRc, okSell, sellRc);
+      // Rollback: cancel whichever side was placed
+      if(g_buyStopTicket > 0)  CancelPending(g_buyStopTicket);
+      if(g_sellStopTicket > 0) CancelPending(g_sellStopTicket);
+      g_buyStopTicket  = 0;
+      g_sellStopTicket = 0;
+      CancelStraddleByComment();
+      g_straddleActive = false;
       return false;
    }
 
-   PrintFormat("ENTRY %s vol=%.2f px=%.5f retcode=%d",
-               (dir > 0 ? "BUY" : "SELL"), vol, price, trade.ResultRetcode());
+   // 9) Resolve tickets if the terminal did not report them
+   if(g_buyStopTicket == 0)
+      g_buyStopTicket = FindPendingTicket(ORDER_TYPE_BUY_STOP, buyEntry);
+   if(g_sellStopTicket == 0)
+      g_sellStopTicket = FindPendingTicket(ORDER_TYPE_SELL_STOP, sellEntry);
 
-   g_lastEntryMs  = NowMs();
-   g_lastEntryDir = dir;
-   return true;
+   g_straddleRefPrice   = ref;
+   g_straddlePlacedTime = TimeCurrent();
+   g_straddleActive     = (g_buyStopTicket > 0 || g_sellStopTicket > 0);
+
+   PrintFormat("STRADDLE placed: ref=%.5f buy=%.5f tp=%.5f sl=%.5f sell=%.5f tp=%.5f sl=%.5f",
+               ref, buyEntry, buyTp, buySl, sellEntry, sellTp, sellSl);
+   return g_straddleActive;
 }
 
 //+------------------------------------------------------------------+
-//| PLACEHOLDER: replace with your real entry trigger.              |
-//| Return true and set dir (+1 buy, -1 sell) to allow entry.       |
-//| Default returns false -> Scalper_Pro will NOT trade until       |
-//| this function is implemented by the user.                       |
+//| If one side of the straddle filled, react per config             |
 //+------------------------------------------------------------------+
-bool ShouldEnter(int &dir)
+void ManageStraddle()
 {
-   dir = 0;
-   return false;
+   if(!g_straddleActive) return;
+
+   bool buyPending  = PendingExists(g_buyStopTicket);
+   bool sellPending = PendingExists(g_sellStopTicket);
+
+   // If neither is pending, the straddle is done (both filled/cancelled/
+   // expired). Clear state.
+   if(!buyPending && !sellPending)
+   {
+      g_buyStopTicket  = 0;
+      g_sellStopTicket = 0;
+      g_straddleActive = false;
+      return;
+   }
+
+   // One side filled -> optionally cancel the other
+   if(buyPending && !sellPending && InpCancelOppositeOnFill)
+   {
+      Print("SELL side filled; cancelling BUY STOP");
+      CancelPending(g_buyStopTicket);
+      g_buyStopTicket = 0;
+      g_straddleActive = false;
+   }
+   else if(sellPending && !buyPending && InpCancelOppositeOnFill)
+   {
+      Print("BUY side filled; cancelling SELL STOP");
+      CancelPending(g_sellStopTicket);
+      g_sellStopTicket = 0;
+      g_straddleActive = false;
+   }
 }
 
 //+------------------------------------------------------------------+
@@ -353,33 +546,39 @@ void OnTick()
 {
    UpdateDailyEquity();
 
-   // Emergency close
+   // Emergency close check (kept from previous version)
    if(InpEmergencyClose && DailyLossBreached() && OwnPositionCount() > 0)
    {
       Print("EMERGENCY CLOSE: daily loss breached");
       CloseAll();
+      CancelStraddle();
       return;
    }
 
+   // Always maintain the straddle (cancel opposite if filled, etc.)
+   ManageStraddle();
+
    if(!InpEnableTrading) return;
+
+   // If a straddle is already active, do not place another one
+   if(g_straddleActive) return;
+
+   // If any own positions are open, do not place a new straddle
+   // (pending orders themselves do not count against MaxPositions;
+   //  open positions do)
+   if(OwnPositionCount() > 0) return;
+
    if(DailyLossBreached()) return;
-   if(!InSession()) return;
+   if(!InSession())        return;
+   if(!CooldownPassed())   return;
 
-   int dir = 0;
-   if(!ShouldEnter(dir) || dir == 0) return;
-
-   if(!CooldownPassed()) return;
-
-   int dirSum;
-   int openCount = CountOwnPositions(dirSum);
-   if(openCount >= InpMaxPositions) return;
-
-   if(g_lastEntryDir == dir && g_lastEntryMs > 0) return;
-
+   // Broker / account permissions
    if(!acc.TradeAllowed()) return;
    if(sym.TradeMode() != SYMBOL_TRADE_MODE_FULL) return;
 
-   ExecuteEntry(dir);
+   // Place the straddle
+   if(PlaceStraddle())
+      g_lastEntryMs = NowMs();   // cooldown starts when placed
 }
 
 void CloseAll()
@@ -426,14 +625,17 @@ void UpdateDashboard()
    DrawLabel("SPREAD",  x, y+lh*2, StringFormat("Spread: %.0f pts (max %.0f)", spread, InpMaxSpreadPoints),
              spread<=InpMaxSpreadPoints?clrLime:clrRed);
    DrawLabel("LOT",     x, y+lh*3, StringFormat("Fixed lot: %.2f", InpLotSize), clrWhite);
-   DrawLabel("STOPS",   x, y+lh*4, "SL/TP: NONE", clrOrange);
-   DrawLabel("TRIGGER", x, y+lh*5, "Trigger: ShouldEnter()", clrSilver);
+   DrawLabel("STOPS",   x, y+lh*4, "SL/TP: on stop orders", clrOrange);
+   DrawLabel("TRIGGER", x, y+lh*5, "Trigger: Straddle (pending stops)", clrSilver);
    DrawLabel("POS",     x, y+lh*6, StringFormat("Open positions: %d / %d", cnt, InpMaxPositions),
              cnt >= InpMaxPositions ? clrRed : clrWhite);
    DrawLabel("PNL",     x, y+lh*7, StringFormat("Floating P/L: %.2f", pnl),
              pnl>=0?clrLime:clrRed);
    DrawLabel("DD",      x, y+lh*8, StringFormat("Daily DD: %.2f%% / %.2f%%", dd, InpMaxDailyLoss),
              dd >= InpMaxDailyLoss ? clrRed : clrWhite);
+   DrawLabel("STRADDLE", x, y+lh*9, StringFormat("Straddle: ref=%.5f  buy#%I64u  sell#%I64u  active=%s",
+             g_straddleRefPrice, g_buyStopTicket, g_sellStopTicket,
+             g_straddleActive ? "YES" : "NO"), clrSilver);
 }
 
 void DrawLabel(string name, int x, int y, string text, color clr)
