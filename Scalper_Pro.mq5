@@ -4,7 +4,7 @@
 //|                              execution shell (pending stops).    |
 //+------------------------------------------------------------------+
 #property copyright "Scalper Pro"
-#property version   "2.10"
+#property version   "2.20"
 #property strict
 // Fixed-lot straddle execution shell using pending stop orders.
 
@@ -41,6 +41,11 @@ input double   InpStraddleDistance    = 5.0;         // Distance from ref price 
 input double   InpTpDistance          = 10.0;        // TP distance from stop entry (price units)
 input bool     InpCancelOppositeOnFill = true;       // Cancel opposite pending when one fills
 input int      InpPendingExpiryMinutes = 0;          // Pending order expiry (0 = no expiry)
+
+input group "=== CYCLE LOOP ==="
+input bool     InpLoopEnabled           = true;      // Enable auto-repeating cycle
+input bool     InpCloseAllOnCycleEnd    = true;      // Force-close other open positions on TP/SL hit
+input int      InpHistoryLookbackSeconds= 60;        // Lookback for TP/SL detection (sec)
 
 input group "=== SPREAD / SLIPPAGE ==="
 input double   InpMaxSpreadPoints     = 50;          // Max spread (points)
@@ -82,6 +87,26 @@ ulong          g_sellStopTicket = 0;
 double         g_straddleRefPrice = 0;      // price both orders were anchored to
 datetime       g_straddlePlacedTime = 0;
 bool           g_straddleActive = false;    // true while at least one pending straddle order is outstanding
+
+//--- Cycle state machine
+enum ECyclePhase
+{
+   PHASE_IDLE       = 0,   // ready to place, cooldown/gates permitting
+   PHASE_PLACING    = 1,   // transient: straddle being placed this tick
+   PHASE_WAITING    = 2,   // straddle placed, both sides pending
+   PHASE_IN_TRADE   = 3,   // at least one side filled, position(s) open
+   PHASE_RESOLVING  = 4    // cleanup in progress, then -> IDLE
+};
+
+ECyclePhase g_phase           = PHASE_IDLE;
+long        g_cycleCompleteMs = 0;     // NowMs() when last cycle ended
+int         g_cycleCount      = 0;     // completed cycles since EA start
+string      g_lastResolveKind = "";    // "TP" or "SL"
+datetime    g_lastResolveTime = 0;
+
+//--- Position tickets we are tracking for the current cycle
+ulong       g_trackedPositions[];      // array of position tickets
+int         g_baseOwnPos      = 0;     // own position count sampled at cycle placement
 
 // Dashboard
 string         g_dashPrefix = "TS_V1_";
@@ -137,8 +162,17 @@ int OnInit()
    g_sellStopTicket = 0;
    g_straddleActive = false;
 
+   // Init cycle state
+   g_phase           = PHASE_IDLE;
+   g_cycleCompleteMs = 0;
+   g_cycleCount      = 0;
+   g_lastResolveKind = "";
+   g_lastResolveTime = 0;
+   ArrayResize(g_trackedPositions, 0);
+
    // Best-effort cleanup of orphan straddle pendings from a previous run
    CancelStraddleByComment();
+   DeleteAllOwnPendings();   // sweep orphans from a prior run
 
    if(!EventSetMillisecondTimer(50))
    {
@@ -160,6 +194,7 @@ void OnDeinit(const int reason)
    EventKillTimer();
    ObjectsDeleteAll(0, g_dashPrefix);
    CancelStraddle();
+   DeleteAllOwnPendings();
    Comment("");
 }
 
@@ -415,6 +450,15 @@ bool PlaceStraddle()
    MqlTick t;
    if(!SymbolInfoTick(g_symbol, t)) return false;
 
+   // Spread gate
+   if(CurrentSpreadPoints() > InpMaxSpreadPoints)
+   {
+      if(InpVerboseLog)
+         PrintFormat("Skip straddle: spread %.0f > max %.0f",
+                     CurrentSpreadPoints(), InpMaxSpreadPoints);
+      return false;
+   }
+
    // 1) Reference price (midpoint)
    double ref = (t.ask + t.bid) * 0.5;
 
@@ -463,19 +507,21 @@ bool PlaceStraddle()
       timeType = ORDER_TIME_SPECIFIED;
    }
 
-   // 8) Send orders, capturing each ticket immediately
+   // 8) Send orders
    g_buyStopTicket  = 0;
    g_sellStopTicket = 0;
 
    bool okBuy = trade.BuyStop(vol, buyEntry, g_symbol, buySl, buyTp, timeType, expiry, "Scalper_Pro Straddle BUY");
    uint buyRc = trade.ResultRetcode();
-   if(okBuy) g_buyStopTicket = trade.ResultOrder();
 
    bool okSell = trade.SellStop(vol, sellEntry, g_symbol, sellSl, sellTp, timeType, expiry, "Scalper_Pro Straddle SELL");
    uint sellRc = trade.ResultRetcode();
-   if(okSell) g_sellStopTicket = trade.ResultOrder();
 
-   if(!okBuy || !okSell)
+   // 9) Resolve tickets robustly (do not rely on ResultOrder())
+   g_buyStopTicket  = FindPendingTicket(ORDER_TYPE_BUY_STOP, buyEntry);
+   g_sellStopTicket = FindPendingTicket(ORDER_TYPE_SELL_STOP, sellEntry);
+
+   if(!okBuy || !okSell || g_buyStopTicket == 0 || g_sellStopTicket == 0)
    {
       PrintFormat("Straddle placement failed. buy_ok=%d buy_rc=%u sell_ok=%d sell_rc=%u",
                   okBuy, buyRc, okSell, sellRc);
@@ -489,19 +535,193 @@ bool PlaceStraddle()
       return false;
    }
 
-   // 9) Resolve tickets if the terminal did not report them
-   if(g_buyStopTicket == 0)
-      g_buyStopTicket = FindPendingTicket(ORDER_TYPE_BUY_STOP, buyEntry);
-   if(g_sellStopTicket == 0)
-      g_sellStopTicket = FindPendingTicket(ORDER_TYPE_SELL_STOP, sellEntry);
-
    g_straddleRefPrice   = ref;
    g_straddlePlacedTime = TimeCurrent();
-   g_straddleActive     = (g_buyStopTicket > 0 || g_sellStopTicket > 0);
+   g_straddleActive     = true;
 
-   PrintFormat("STRADDLE placed: ref=%.5f buy=%.5f tp=%.5f sl=%.5f sell=%.5f tp=%.5f sl=%.5f",
+   PrintFormat("STRADDLE placed: ref=%.5f buy=%.5f tp=%.5f sl=%.5f sell=%.5f tp=%.5f sl=%.5f | phase=WAITING",
                ref, buyEntry, buyTp, buySl, sellEntry, sellTp, sellSl);
    return g_straddleActive;
+}
+
+//+------------------------------------------------------------------+
+//| Any own pending order outstanding?                               |
+//+------------------------------------------------------------------+
+bool AnyPendingExists()
+{
+   for(int i = OrdersTotal() - 1; i >= 0; i--)
+   {
+      ulong ticket = OrderGetTicket(i);
+      if(ticket == 0) continue;
+      if(!OrderSelect(ticket)) continue;
+      if(OrderGetInteger(ORDER_MAGIC) != InpMagic) continue;
+      if(OrderGetString(ORDER_SYMBOL) != g_symbol) continue;
+      return true;
+   }
+   return false;
+}
+
+//+------------------------------------------------------------------+
+//| Count own open positions (magic + symbol)                        |
+//+------------------------------------------------------------------+
+int OwnPositionCountEx()
+{
+   int count = 0;
+   for(int i = PositionsTotal() - 1; i >= 0; i--)
+   {
+      if(!pos.SelectByIndex(i)) continue;
+      if(pos.Magic() != InpMagic) continue;
+      if(pos.Symbol() != g_symbol) continue;
+      count++;
+   }
+   return count;
+}
+
+//+------------------------------------------------------------------+
+//| Snapshot all own open position tickets into the tracked array    |
+//+------------------------------------------------------------------+
+void RefreshTrackedPositions()
+{
+   ArrayResize(g_trackedPositions, 0);
+   for(int i = PositionsTotal() - 1; i >= 0; i--)
+   {
+      if(!pos.SelectByIndex(i)) continue;
+      if(pos.Magic() != InpMagic) continue;
+      if(pos.Symbol() != g_symbol) continue;
+      int n = ArraySize(g_trackedPositions);
+      ArrayResize(g_trackedPositions, n + 1);
+      g_trackedPositions[n] = pos.Ticket();
+   }
+}
+
+//+------------------------------------------------------------------+
+//| Append newly opened own positions without dropping closed ones   |
+//+------------------------------------------------------------------+
+void TrackOpenPositions()
+{
+   for(int i = PositionsTotal() - 1; i >= 0; i--)
+   {
+      if(!pos.SelectByIndex(i)) continue;
+      if(pos.Magic() != InpMagic) continue;
+      if(pos.Symbol() != g_symbol) continue;
+
+      ulong ticket = pos.Ticket();
+      bool found = false;
+      for(int k = 0; k < ArraySize(g_trackedPositions); k++)
+      {
+         if(g_trackedPositions[k] == ticket) { found = true; break; }
+      }
+      if(!found)
+      {
+         int n = ArraySize(g_trackedPositions);
+         ArrayResize(g_trackedPositions, n + 1);
+         g_trackedPositions[n] = ticket;
+      }
+   }
+}
+
+//+------------------------------------------------------------------+
+//| Determine how the last own position closed: TP / SL / OTHER / "" |
+//+------------------------------------------------------------------+
+string GetCloseReason()
+{
+   if(!HistorySelect(TimeCurrent() - InpHistoryLookbackSeconds, TimeCurrent() + 5))
+      return "";
+
+   string result = "";
+   int deals = HistoryDealsTotal();
+   for(int i = deals - 1; i >= 0; i--)
+   {
+      ulong dealTicket = HistoryDealGetTicket(i);
+      if(dealTicket == 0) continue;
+      if(HistoryDealGetInteger(dealTicket, DEAL_MAGIC) != InpMagic) continue;
+      if(HistoryDealGetString(dealTicket, DEAL_SYMBOL) != g_symbol) continue;
+      if(HistoryDealGetInteger(dealTicket, DEAL_ENTRY) != DEAL_ENTRY_OUT) continue;
+
+      long reason = HistoryDealGetInteger(dealTicket, DEAL_REASON);
+      if(reason == DEAL_REASON_TP) return "TP";
+      if(reason == DEAL_REASON_SL) return "SL";
+      result = "OTHER";
+   }
+   return result;
+}
+
+//+------------------------------------------------------------------+
+//| Detect that the tracked cycle positions are all closed           |
+//+------------------------------------------------------------------+
+bool DetectTpSlResolution()
+{
+   bool hasTracked = (ArraySize(g_trackedPositions) > 0);
+   bool anyOpen    = false;
+
+   if(hasTracked)
+   {
+      for(int i = 0; i < ArraySize(g_trackedPositions); i++)
+      {
+         if(PositionSelectByTicket(g_trackedPositions[i]))
+         {
+            anyOpen = true;
+            break;
+         }
+      }
+   }
+   else
+   {
+      anyOpen = (OwnPositionCountEx() > g_baseOwnPos);
+   }
+
+   if(!anyOpen)
+   {
+      g_phase = PHASE_RESOLVING;
+      return true;
+   }
+   return false;
+}
+
+//+------------------------------------------------------------------+
+//| Force-close all own open positions                              |
+//+------------------------------------------------------------------+
+void ForceCloseAllOwnPositions()
+{
+   for(int i = PositionsTotal() - 1; i >= 0; i--)
+   {
+      if(!pos.SelectByIndex(i)) continue;
+      if(pos.Magic() != InpMagic) continue;
+      if(pos.Symbol() != g_symbol) continue;
+      trade.PositionClose(pos.Ticket());
+   }
+}
+
+//+------------------------------------------------------------------+
+//| Delete all own pending orders                                   |
+//+------------------------------------------------------------------+
+void DeleteAllOwnPendings()
+{
+   for(int i = OrdersTotal() - 1; i >= 0; i--)
+   {
+      ulong ticket = OrderGetTicket(i);
+      if(ticket == 0) continue;
+      if(!OrderSelect(ticket)) continue;
+      if(OrderGetInteger(ORDER_MAGIC) != InpMagic) continue;
+      if(OrderGetString(ORDER_SYMBOL) != g_symbol) continue;
+      CancelPending(ticket);
+   }
+   g_buyStopTicket  = 0;
+   g_sellStopTicket = 0;
+   g_straddleActive = false;
+}
+
+//+------------------------------------------------------------------+
+//| Close out the current cycle and arm the cooldown                 |
+//+------------------------------------------------------------------+
+void CompleteCycle()
+{
+   g_cycleCount++;
+   g_cycleCompleteMs = NowMs();
+   g_phase           = PHASE_IDLE;
+   ArrayResize(g_trackedPositions, 0);
+   PrintFormat("CYCLE #%d complete: %s", g_cycleCount,
+               g_lastResolveKind == "" ? "UNKNOWN" : g_lastResolveKind);
 }
 
 //+------------------------------------------------------------------+
@@ -542,45 +762,126 @@ void ManageStraddle()
 }
 
 //+------------------------------------------------------------------+
+//| Drive the cycle state machine                                    |
+//+------------------------------------------------------------------+
+void ManageCycle()
+{
+   switch(g_phase)
+   {
+      case PHASE_WAITING:
+      {
+         if(OwnPositionCountEx() > g_baseOwnPos)
+         {
+            RefreshTrackedPositions();
+            ManageStraddle();
+            g_phase = PHASE_IN_TRADE;
+            if(InpVerboseLog)
+               PrintFormat("CYCLE: fill detected (%d position(s) open)", OwnPositionCountEx());
+         }
+         else if(!AnyPendingExists())
+         {
+            // Both sides vanished without a fill (manual cancel / expiry)
+            g_buyStopTicket   = 0;
+            g_sellStopTicket  = 0;
+            g_straddleActive  = false;
+            g_cycleCompleteMs = NowMs();
+            g_phase           = PHASE_IDLE;
+            Print("CYCLE: straddle cancelled/expired without fill -> IDLE");
+         }
+         break;
+      }
+
+      case PHASE_IN_TRADE:
+         TrackOpenPositions();
+         ManageStraddle();
+         DetectTpSlResolution();
+         break;
+
+      case PHASE_RESOLVING:
+      {
+         string reason = GetCloseReason();
+         if(reason != "")
+         {
+            g_lastResolveKind = reason;
+            g_lastResolveTime = TimeCurrent();
+            if(InpVerboseLog)
+               PrintFormat("CYCLE: resolved via %s", reason);
+         }
+
+         if(InpCloseAllOnCycleEnd)
+            ForceCloseAllOwnPositions();
+         DeleteAllOwnPendings();
+         CompleteCycle();
+         break;
+      }
+
+      default:
+         break;
+   }
+}
+
+//+------------------------------------------------------------------+
 //| Main tick handler                                                |
 //+------------------------------------------------------------------+
 void OnTick()
 {
    UpdateDailyEquity();
 
-   // Emergency close check (kept from previous version)
-   if(InpEmergencyClose && DailyLossBreached() && OwnPositionCount() > 0)
+   // Cycle state machine first (WAITING/IN_TRADE/RESOLVING handling)
+   ManageCycle();
+
+   // Emergency close check
+   if(InpEmergencyClose && DailyLossBreached() && OwnPositionCountEx() > 0)
    {
       Print("EMERGENCY CLOSE: daily loss breached");
       CloseAll();
-      CancelStraddle();
+      DeleteAllOwnPendings();
+      if(g_phase != PHASE_IDLE)
+      {
+         g_cycleCompleteMs = NowMs();
+         g_phase           = PHASE_IDLE;
+      }
       return;
    }
 
-   // Always maintain the straddle (cancel opposite if filled, etc.)
-   ManageStraddle();
-
    if(!InpEnableTrading) return;
 
-   // If a straddle is already active, do not place another one
-   if(g_straddleActive) return;
+   // Single-shot mode: allow one placement, then stop
+   if(!InpLoopEnabled && g_straddlePlacedTime != 0) return;
 
-   // If any own positions are open, do not place a new straddle
-   // (pending orders themselves do not count against MaxPositions;
-   //  open positions do)
-   if(OwnPositionCount() > 0) return;
+   // Only IDLE may place a new straddle
+   if(g_phase != PHASE_IDLE) return;
+
+   // One cycle at a time unless concurrent positions are allowed
+   if(InpCloseAllOnCycleEnd && OwnPositionCountEx() > 0) return;
+
+   // No stray pendings before placing
+   if(AnyPendingExists()) return;
 
    if(DailyLossBreached()) return;
    if(!InSession())        return;
    if(!CooldownPassed())   return;
+
+   // Cycle-end cooldown
+   if(g_cycleCompleteMs > 0 && NowMs() - g_cycleCompleteMs < InpEntryCooldownMs) return;
 
    // Broker / account permissions
    if(!acc.TradeAllowed()) return;
    if(sym.TradeMode() != SYMBOL_TRADE_MODE_FULL) return;
 
    // Place the straddle
+   g_phase      = PHASE_PLACING;
+   g_baseOwnPos = OwnPositionCountEx();
+
    if(PlaceStraddle())
+   {
       g_lastEntryMs = NowMs();   // cooldown starts when placed
+      g_phase       = PHASE_WAITING;
+   }
+   else
+   {
+      g_phase = PHASE_IDLE;
+   }
 }
 
 void CloseAll()
@@ -606,6 +907,32 @@ void OnTimer()
 //+------------------------------------------------------------------+
 //| Dashboard                                                        |
 //+------------------------------------------------------------------+
+string PhaseName()
+{
+   switch(g_phase)
+   {
+      case PHASE_IDLE:      return "IDLE";
+      case PHASE_PLACING:   return "PLACING";
+      case PHASE_WAITING:   return "WAITING";
+      case PHASE_IN_TRADE:  return "IN TRADE";
+      case PHASE_RESOLVING: return "RESOLVING";
+   }
+   return "?";
+}
+
+color PhaseColor()
+{
+   switch(g_phase)
+   {
+      case PHASE_IDLE:      return clrSilver;
+      case PHASE_PLACING:   return clrYellow;
+      case PHASE_WAITING:   return clrAqua;
+      case PHASE_IN_TRADE:  return clrLime;
+      case PHASE_RESOLVING: return clrOrange;
+   }
+   return clrWhite;
+}
+
 void UpdateDashboard()
 {
    // throttle dashboard to ~200ms
@@ -638,6 +965,11 @@ void UpdateDashboard()
    DrawLabel("STRADDLE", x, y+lh*9, StringFormat("Straddle: ref=%.5f  buy#%I64u  sell#%I64u  active=%s",
              g_straddleRefPrice, g_buyStopTicket, g_sellStopTicket,
              g_straddleActive ? "YES" : "NO"), clrSilver);
+   DrawLabel("PHASE",   x, y+lh*10, StringFormat("Phase: %s  Loop: %s", PhaseName(), InpLoopEnabled ? "ON" : "OFF"),
+             PhaseColor());
+   DrawLabel("CYCLE",   x, y+lh*11, StringFormat("Cycle: #%d  Last: %s  (%s)",
+             g_cycleCount, g_lastResolveKind == "" ? "-" : g_lastResolveKind,
+             g_lastResolveTime > 0 ? TimeToString(g_lastResolveTime, TIME_DATE|TIME_SECONDS) : "-"), clrSilver);
 }
 
 void DrawLabel(string name, int x, int y, string text, color clr)
