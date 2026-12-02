@@ -81,6 +81,10 @@ input int      InpSessionEndHour      = 20;          // Session end hour (EAT)
 input int      InpSessionEndMin       = 0;           // Session end minute (EAT)
 input int      InpServerUtcOffset     = 2;           // Broker server UTC offset (hours)
 
+input group "=== DIAGNOSTICS ==="
+input int      InpRejectLogThrottleMs = 1000;        // Throttle identical rejections (ms)
+input bool     InpLogEveryReject      = false;       // Log every rejected tick (debug/spammy)
+
 //+------------------------------------------------------------------+
 //| TICK STRUCTURE                                                   |
 //+------------------------------------------------------------------+
@@ -142,6 +146,13 @@ int            g_dayStamp      = -1;
 double         g_atr           = 0;
 double         g_shortVol      = 0;
 
+// Diagnostics (rejection logging)
+string         g_rejectReason         = "";
+string         g_lastRejectLogged     = "";
+long           g_lastRejectLogMs      = 0;
+int            g_rejectLogThrottleMs  = 1000;
+bool           g_logEveryReject       = false;
+
 // Opp-exit counters
 int            g_oppCountBuy = 0;   // ticks opposing BUY position
 int            g_oppCountSell = 0;
@@ -189,6 +200,10 @@ int OnInit()
    ArrayResize(g_ticks, g_tickCap);
    g_tickHead = 0;
    g_tickCount = 0;
+
+   // Diagnostics
+   g_rejectLogThrottleMs = InpRejectLogThrottleMs;
+   g_logEveryReject      = InpLogEveryReject;
 
    // ATR handle check via CopyBuffer
    if(InpAtrPeriod < 1)
@@ -396,19 +411,39 @@ void ComputeMomentum()
                         + 0.25 * aNorm);
 
    // Signal evaluation
-   bool spreadOK = (CurrentSpreadPoints() <= InpMaxSpreadPoints);
-   bool buy  = (g_mom.impulse300 > 0)
-            && (g_mom.velocity > InpMinVelocity)
-            && (g_mom.consistency >= InpMinConsistency)
-            && (g_mom.score >= InpMinMomentumScore)
-            && (g_mom.acceleration > 0 || g_mom.consistency >= InpStrongConsistency)
-            && spreadOK;
-   bool sell = (g_mom.impulse300 < 0)
-            && (g_mom.velocity < -InpMinVelocity)
-            && (g_mom.consistency >= InpMinConsistency)
-            && (g_mom.score >= InpMinMomentumScore)
-            && (g_mom.acceleration < 0 || g_mom.consistency >= InpStrongConsistency)
-            && spreadOK;
+   bool spreadOK     = (CurrentSpreadPoints() <= InpMaxSpreadPoints);
+   bool buyImpulse   = (g_mom.impulse300 > 0);
+   bool sellImpulse  = (g_mom.impulse300 < 0);
+   bool buyVelocity  = (g_mom.velocity > InpMinVelocity);
+   bool sellVelocity = (g_mom.velocity < -InpMinVelocity);
+   bool consOK       = (g_mom.consistency >= InpMinConsistency);
+   bool scoreOK      = (g_mom.score >= InpMinMomentumScore);
+   bool buyAccel     = (g_mom.acceleration > 0 || g_mom.consistency >= InpStrongConsistency);
+   bool sellAccel    = (g_mom.acceleration < 0 || g_mom.consistency >= InpStrongConsistency);
+   bool buy  = buyImpulse  && buyVelocity  && consOK && scoreOK && buyAccel  && spreadOK;
+   bool sell = sellImpulse && sellVelocity && consOK && scoreOK && sellAccel && spreadOK;
+
+   // Diagnostics: record the FIRST blocking reason for the impulse side only
+   if(buyImpulse && !buy)
+   {
+      if(!spreadOK)         Reject("BUY blocked: spread too wide");
+      else if(!buyVelocity) Reject("BUY blocked: velocity too low");
+      else if(!consOK)      Reject("BUY blocked: consistency too low");
+      else if(!scoreOK)     Reject("BUY blocked: momentum score too low");
+      else if(!buyAccel)    Reject("BUY blocked: acceleration weak & consistency not strong");
+   }
+   else if(sellImpulse && !sell)
+   {
+      if(!spreadOK)          Reject("SELL blocked: spread too wide");
+      else if(!sellVelocity) Reject("SELL blocked: velocity too low");
+      else if(!consOK)       Reject("SELL blocked: consistency too low");
+      else if(!scoreOK)      Reject("SELL blocked: momentum score too low");
+      else if(!sellAccel)    Reject("SELL blocked: acceleration weak & consistency not strong");
+   }
+   else if(!buyImpulse && !sellImpulse)
+   {
+      Reject("No directional impulse (price flat)");
+   }
 
    g_mom.signal = buy ? 1 : (sell ? -1 : 0);
    g_mom.valid = true;
@@ -679,6 +714,39 @@ double NormalizePrice(double p)
 }
 
 //+------------------------------------------------------------------+
+//| Diagnostics: rejected-entry logging                              |
+//+------------------------------------------------------------------+
+void Reject(string reason)
+{
+   if(g_rejectReason == "")
+      g_rejectReason = reason;
+}
+
+void LogRejectIfAny()
+{
+   if(g_rejectReason == "") return;
+   if(!InpVerboseLog && !g_logEveryReject) { g_rejectReason = ""; return; }
+
+   long now = NowMs();
+   if(!g_logEveryReject
+      && g_rejectReason == g_lastRejectLogged
+      && (now - g_lastRejectLogMs) < g_rejectLogThrottleMs)
+   {
+      g_rejectReason = "";
+      return;
+   }
+
+   PrintFormat("[NO-TRADE] %s | score=%.1f vel=%.5f acc=%.5f cons=%.2f spread=%.0f",
+               g_rejectReason,
+               g_mom.score, g_mom.velocity, g_mom.acceleration,
+               g_mom.consistency, CurrentSpreadPoints());
+
+   g_lastRejectLogged = g_rejectReason;
+   g_lastRejectLogMs  = now;
+   g_rejectReason     = "";
+}
+
+//+------------------------------------------------------------------+
 //| Entry cooldown                                                   |
 //+------------------------------------------------------------------+
 bool CooldownPassed()
@@ -693,15 +761,20 @@ bool CooldownPassed()
 //+------------------------------------------------------------------+
 bool ExecuteEntry(int dir)
 {
-   if(!InpEnableTrading) { return false; }
-   if(!sym.RefreshRates()) return false;
+   if(!InpEnableTrading) { Reject("Trading disabled (InpEnableTrading=false)"); return false; }
+   if(!sym.RefreshRates()) { Reject("RefreshRates failed"); return false; }
 
    MqlTick t;
-   if(!SymbolInfoTick(g_symbol, t)) return false;
+   if(!SymbolInfoTick(g_symbol, t)) { Reject("SymbolInfoTick failed"); return false; }
 
    double price = (dir > 0) ? t.ask : t.bid;
    double slDist = CalcSlDistance(price);
-   if(slDist <= 0) { if(InpVerboseLog) Print("SL calc failed"); return false; }
+   if(slDist <= 0)
+   {
+      if(InpVerboseLog) Print("SL calc failed");
+      Reject("SL distance calc failed (too wide vs ATR cap)");
+      return false;
+   }
 
    double sl, tp;
    if(dir > 0)
@@ -720,16 +793,25 @@ bool ExecuteEntry(int dir)
    if(MathAbs(price - sl) < minDist || MathAbs(price - tp) < minDist)
    {
       if(InpVerboseLog) Print("SL/TP too close to broker min");
+      Reject("SL/TP closer than broker StopsLevel");
       return false;
    }
 
    double vol = CalcVolume(price, sl, dir > 0);
-   if(vol <= 0) return false;
+   if(vol <= 0)
+   {
+      Reject("Volume calc failed (risk/margin/min-lot)");
+      return false;
+   }
 
    // Risk limits
    int curDir;
    int openCount = CountOwnPositions(curDir);
-   if(openCount >= InpMaxPositions) { return false; }
+   if(openCount >= InpMaxPositions)
+   {
+      Reject("Max positions reached");
+      return false;
+   }
 
    double aggRisk = OpenRiskDollars();
    double newTradeRisk = MathAbs(OrderProfitAtVol(price, sl, vol, dir > 0));
@@ -738,6 +820,7 @@ bool ExecuteEntry(int dir)
    {
       if(InpVerboseLog) PrintFormat("Agg risk limit: %.2f+%.2f > %.2f",
                                     aggRisk, newTradeRisk, maxAggDollar);
+      Reject("Aggregate risk limit would be exceeded");
       return false;
    }
 
@@ -878,6 +961,7 @@ void ManageSingle(int idx)
 //+------------------------------------------------------------------+
 void OnTick()
 {
+   g_rejectReason = "";
    UpdateDailyEquity();
    CollectTick();
    UpdateVolatility();
@@ -895,37 +979,86 @@ void OnTick()
    ManagePositions();
 
    // New entries only in session + not daily breach + trading enabled
-   if(!InpEnableTrading) return;
+   if(!InpEnableTrading)
+   {
+      Reject("Trading disabled");
+      LogRejectIfAny();
+      return;
+   }
    if(DailyLossBreached())
    {
       static int logOnce = 0;
       if(logOnce++ % 1000 == 0) Print("Daily loss limit - no new entries");
+      Reject("Daily loss limit breached");
+      LogRejectIfAny();
       return;
    }
-   if(!InSession()) return;
-   if(!g_mom.valid || g_mom.signal == 0) return;
+   if(!InSession())
+   {
+      Reject("Outside session window");
+      LogRejectIfAny();
+      return;
+   }
+   if(!g_mom.valid)
+   {
+      Reject("Momentum not valid (insufficient data)");
+      LogRejectIfAny();
+      return;
+   }
+   if(g_mom.signal == 0)
+   {
+      LogRejectIfAny();
+      return;
+   }
 
    // Cooldown
-   if(!CooldownPassed()) return;
+   if(!CooldownPassed())
+   {
+      Reject("Entry cooldown active");
+      LogRejectIfAny();
+      return;
+   }
 
    // Position limit
    int dirSum;
    int openCount = CountOwnPositions(dirSum);
-   if(openCount >= InpMaxPositions) return;
+   if(openCount >= InpMaxPositions)
+   {
+      Reject("Max positions reached");
+      LogRejectIfAny();
+      return;
+   }
 
    // Re-entry gate: require either fresh impulse (direction change)
    // or meaningful score increase
    if(g_lastEntryDir == g_mom.signal && g_lastEntryMs > 0)
    {
       if(g_mom.score - g_lastEntryScore < InpReentryScoreDelta)
+      {
+         Reject("Re-entry blocked: score increase too small");
+         LogRejectIfAny();
          return;
+      }
    }
 
    // Trading permissions
-   if(!acc.TradeAllowed()) return;
-   if(!sym.TradeMode() == SYMBOL_TRADE_MODE_FULL) return;
+   if(!acc.TradeAllowed())
+   {
+      Reject("Account trading not allowed");
+      LogRejectIfAny();
+      return;
+   }
+   if(sym.TradeMode() != SYMBOL_TRADE_MODE_FULL)
+   {
+      Reject("Symbol trade mode not FULL");
+      LogRejectIfAny();
+      return;
+   }
 
-   ExecuteEntry(g_mom.signal);
+   if(!ExecuteEntry(g_mom.signal))
+      LogRejectIfAny();
+   else
+      g_rejectReason = "";
 }
 
 void CloseAll()
@@ -988,6 +1121,9 @@ void UpdateDashboard()
    DrawLabel("DD",      x, y+lh*9, StringFormat("Daily DD: %.2f%% / %.2f%%", dd, InpMaxDailyLoss),
              dd >= InpMaxDailyLoss ? clrRed : clrWhite);
    DrawLabel("ATR",     x, y+lh*10, StringFormat("ATR M1: %.5f  ShortVol: %.5f", g_atr, g_shortVol), clrSilver);
+   DrawLabel("REASON",  x, y+lh*11, "Last reject: " +
+             (g_rejectReason == "" ? g_lastRejectLogged : g_rejectReason),
+             clrOrange);
 }
 
 void DrawLabel(string name, int x, int y, string text, color clr)
