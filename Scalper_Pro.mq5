@@ -44,6 +44,18 @@ enum ENUM_ENGINE_MODE
 };
 input ENUM_ENGINE_MODE InpEngineMode = ENGINE_1;     // Active engine
 
+input group "=== RISK:REWARD (ENGINE 2 ONLY) ==="
+enum ENUM_RRR
+{
+   RRR_1_1   = 0,   // 1 : 1
+   RRR_1_1_5 = 1,   // 1 : 1.5
+   RRR_1_2   = 2,   // 1 : 2
+   RRR_1_3   = 3,   // 1 : 3
+   RRR_2_1   = 4,   // 2 : 1
+   RRR_3_1   = 5    // 3 : 1
+};
+input ENUM_RRR InpRrr = RRR_1_1;                     // Engine 2 R:R ratio
+
 input group "=== STRADDLE ENTRY ==="
 input double   InpStraddleDistance    = 5.0;         // Distance from ref price to stop order (price units)
 input double   InpTpDistance          = 10.0;        // TP distance from stop entry (price units)
@@ -191,7 +203,9 @@ int OnInit()
          " | fixed lot=", InpLotSize,
          " min lot=", g_volMin, " step=", g_volStep,
          " tickSize=", g_tickSize, " digits=", g_digits);
-   Print("Engine mode: ", (InpEngineMode == ENGINE_1 ? "ENGINE_1" : "ENGINE_2"));
+   PrintFormat("Engine mode: %s%s",
+               (InpEngineMode == ENGINE_1 ? "ENGINE_1" : "ENGINE_2"),
+               (InpEngineMode == ENGINE_1 ? "" : StringFormat(" R:R 1:%.2f", RrrValue())));
    return INIT_SUCCEEDED;
 }
 
@@ -492,9 +506,18 @@ bool PlaceStraddle()
    }
    else // ENGINE_2
    {
-      // Engine 2: 1:1 R:R per side
-      buySl  = NormalizeToTick(ref + d - tpD);   // entry - T
-      sellSl = NormalizeToTick(ref - d + tpD);   // entry + T
+      // Engine 2: SL distance is fixed at T (InpTpDistance).
+      // TP distance = T * RrrValue().
+      double slDist = tpD;                 // SL distance from entry
+      double tpDist = tpD * RrrValue();    // TP distance from entry
+
+      buyEntry  = NormalizeToTick(ref + d);
+      buySl     = NormalizeToTick(buyEntry - slDist);
+      buyTp     = NormalizeToTick(buyEntry + tpDist);
+
+      sellEntry = NormalizeToTick(ref - d);
+      sellSl    = NormalizeToTick(sellEntry + slDist);
+      sellTp    = NormalizeToTick(sellEntry - tpDist);
    }
 
    // 3) Sanity: stop orders must be on the correct side of market
@@ -560,8 +583,9 @@ bool PlaceStraddle()
    g_straddlePlacedTime = TimeCurrent();
    g_straddleActive     = true;
 
-   PrintFormat("STRADDLE placed [%s]: ref=%.5f buy=%.5f tp=%.5f sl=%.5f sell=%.5f tp=%.5f sl=%.5f",
+   PrintFormat("STRADDLE placed [%s%s]: ref=%.5f buy=%.5f tp=%.5f sl=%.5f sell=%.5f tp=%.5f sl=%.5f",
                (InpEngineMode == ENGINE_1 ? "Engine 1" : "Engine 2"),
+               (InpEngineMode == ENGINE_1 ? "" : StringFormat(" R:R 1:%.2f", RrrValue())),
                ref, buyEntry, buyTp, buySl, sellEntry, sellTp, sellSl);
    return g_straddleActive;
 }
@@ -792,6 +816,23 @@ bool OcoEnabled()
 }
 
 //+------------------------------------------------------------------+
+//| Numeric R:R multiplier for Engine 2 (TP distance / SL distance)  |
+//+------------------------------------------------------------------+
+double RrrValue()
+{
+   switch(InpRrr)
+   {
+      case RRR_1_1:   return 1.0;
+      case RRR_1_1_5: return 1.5;
+      case RRR_1_2:   return 2.0;
+      case RRR_1_3:   return 3.0;
+      case RRR_2_1:   return 0.5;   // risk 2 to make 1  => TP/SL = 0.5
+      case RRR_3_1:   return 1.0/3.0;
+   }
+   return 1.0;
+}
+
+//+------------------------------------------------------------------+
 //| Drive the cycle state machine                                    |
 //+------------------------------------------------------------------+
 void ManageCycle()
@@ -995,9 +1036,10 @@ void UpdateDashboard()
    DrawLabel("STRADDLE", x, y+lh*9, StringFormat("Straddle: ref=%.5f  buy#%I64u  sell#%I64u  active=%s",
              g_straddleRefPrice, g_buyStopTicket, g_sellStopTicket,
              g_straddleActive ? "YES" : "NO"), clrSilver);
-   DrawLabel("ENGINE",  x, y+lh*10, "Engine: " + (InpEngineMode == ENGINE_1
-             ? "1 (cross-linked stops)"
-             : "2 (1:1 R:R, OCO forced)"),
+   string engineTxt = (InpEngineMode == ENGINE_1)
+      ? "Engine: 1 (cross-linked stops, derived R:R)"
+      : StringFormat("Engine: 2 (R:R 1:%.2f, OCO forced)", RrrValue());
+   DrawLabel("ENGINE", x, y+lh*10, engineTxt,
              (InpEngineMode == ENGINE_1 ? clrSilver : clrAqua));
    DrawLabel("PHASE",   x, y+lh*11, StringFormat("Phase: %s  Loop: %s", PhaseName(), InpLoopEnabled ? "ON" : "OFF"),
              PhaseColor());
